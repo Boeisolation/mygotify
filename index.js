@@ -254,26 +254,20 @@ async function requestToken(spDc = "", bustNuance = false) {
     throw new Error(`Spotify token error: ${res.status}`);
   }
   const data = await res.json();
+  // Spotify answers an sp_dc it no longer honors with an anonymous token
+  // rather than an error, so that's how an ended session shows.
+  if (spDc && data.isAnonymous) {
+    const e = fail("signIn", t("Your Spotify session has ended: sign in again"));
+    e.sessionEnded = true;
+    throw e;
+  }
   const accessToken = typeof data?.accessToken === "string" ? data.accessToken.trim() : "";
-  if (!accessToken) {
-    if (spDc) {
-      const err = fail("signIn", t("Spotify returned an empty access token"));
-      err.isTokenRejection = true;
-      throw err;
-    }
-    throw new Error("Spotify returned an empty access token");
-  }
-  const isAnonymous = Boolean(data?.isAnonymous);
-  if (spDc && isAnonymous) {
-    const err = fail("signIn", t("Spotify returned an anonymous token for the supplied sp_dc cookie"));
-    err.isTokenRejection = true;
-    throw err;
-  }
+  if (!accessToken) throw new Error("Spotify gave no access token");
   return {
     accessToken,
     clientId: data.clientId || "d8a5ed958d274c2e8ee717e6a4b0971d",
     expiresAt: data.accessTokenExpirationTimestampMs || Date.now() + 3600000,
-    isAnonymous,
+    isAnonymous: Boolean(data.isAnonymous),
     spDc,
   };
 }
@@ -305,10 +299,12 @@ async function getToken() {
     tokenInfo = stored;
     return tokenInfo.accessToken;
   }
-  if (stored && (!stored.accessToken || (spDc && stored.isAnonymous))) {
-    host.storage.remove("token");
+  try {
+    tokenInfo = await requestToken(spDc);
+  } catch (e) {
+    if (e.sessionEnded) signOut();
+    throw e;
   }
-  tokenInfo = await requestToken(spDc);
   host.storage.set("token", tokenInfo);
   return tokenInfo.accessToken;
 }
@@ -550,52 +546,42 @@ export async function signIn() {
     if (host.platform === "linux") {
       throw fail("setup", t("Paste your sp_dc cookie in the settings to sign in"));
     }
+    // Without a continue target the login page ends on "Welcome back" and
+    // never sets sp_dc. The macOS web view's own user agent lacks Safari's
+    // tokens, which Google's sign-in turns away as an embedded browser.
     ({ cookie: cookieHeader } = await host.webSignIn({
       url: "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F",
       cookiesOf: "https://open.spotify.com",
       until: ["sp_dc"],
-      userAgent:
-        host.platform === "darwin"
-          ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15"
-          : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0",
+      ...(host.platform === "darwin" ? { userAgent: visionUA } : {}),
     }));
     spDc = cookieValue(cookieHeader, "sp_dc");
   }
   if (!spDc) {
     throw fail("signIn", t("Spotify didn't take that sign-in: try again"));
   }
-  const prevSpDc = host.storage.get("sp_dc");
-  const prevCookie = host.storage.get("cookie");
-  const prevToken = host.storage.get("token");
-  const prevTokenInfo = tokenInfo;
-
+  const before = Object.fromEntries(sessionKeys.map((key) => [key, host.storage.get(key)]));
   host.storage.set("sp_dc", spDc);
   host.storage.set("cookie", cookieHeader);
   tokenInfo = null;
   host.storage.remove("token");
   try {
-    const acc = await account();
-    if (!acc) {
-      throw fail("signIn", t("Spotify didn't take that sign-in: try again"));
-    }
-    return acc;
+    return await profile();
   } catch (e) {
-    const cause = sanitizeAuthMessage(e?.message || String(e), spDc);
-    if (e?.isTokenRejection) {
-      if (prevSpDc && prevSpDc !== spDc) {
-        host.storage.set("sp_dc", prevSpDc);
-        if (prevCookie !== undefined) host.storage.set("cookie", prevCookie);
-        else host.storage.remove("cookie");
-        if (prevToken !== undefined) host.storage.set("token", prevToken);
-        else host.storage.remove("token");
-        tokenInfo = prevTokenInfo;
-      } else {
-        signOut();
-      }
+    // A sign-in that can't be confirmed leaves things as they were, so the app
+    // and the plugin keep agreeing on who, if anyone, is signed in.
+    for (const key of sessionKeys) {
+      if (before[key] == null) host.storage.remove(key);
+      else host.storage.set(key, before[key]);
     }
-    throw fail("signIn", `${t("Spotify sign-in could not be verified")}: ${cause}`);
+    tokenInfo = null;
+    if (e.sessionEnded) throw fail("signIn", t("Spotify didn't take that sign-in: try again"));
+    const cause = sanitizeAuthMessage(e?.message || String(e), spDc);
+    throw fail("signIn", `${t("Couldn't check that sign-in with Spotify")}: ${cause}`);
   }
 }
+
+const sessionKeys = ["sp_dc", "cookie", "token"];
 
 // A new cookie in the settings ends the session made with the old one: signing
 // in again takes the new one.
@@ -616,41 +602,30 @@ export function signOut() {
 export async function account() {
   const spDc = host.storage.get("sp_dc");
   if (!spDc) return null;
-  let res;
   try {
-    res = await gql("profileAttributes", "53bcb064f6cd18c23f752bc324a791194d20df612d8e1239c735144ab0399ced", {});
+    return await profile();
   } catch (e) {
     const cause = sanitizeAuthMessage(e?.message || String(e), spDc);
     console.warn("account query failed:", cause);
-    if (e?.code) {
-      const err = fail(e.code, cause);
-      if (e.isTokenRejection) err.isTokenRejection = true;
-      throw err;
-    }
-    throw new Error(`profileAttributes failed: ${cause}`);
+    return null;
   }
-  const profile = res?.data?.me?.profile;
-  if (profile && typeof profile === "object") {
-    const id = profile.uri ? profile.uri.replace(/^spotify:user:/, "") : profile.username;
-    const name = profile.name || profile.username;
-    if (id || name) {
-      return {
-        id,
-        name,
-        imageUrl: imageOf(profile.avatar),
-        page: "me",
-      };
-    }
+}
+
+// GraphQL answers can carry errors beside the data, so a profile that came
+// back is used, and the errors only explain a missing one.
+async function profile() {
+  const res = await gql("profileAttributes", "53bcb064f6cd18c23f752bc324a791194d20df612d8e1239c735144ab0399ced", {});
+  const me = res?.data?.me?.profile;
+  if (!me) {
+    const said = (res?.errors || []).map((e) => e?.message).filter(Boolean).join("; ");
+    throw new Error(said || "Spotify sent no profile");
   }
-  if (Array.isArray(res?.errors) && res.errors.length > 0) {
-    const gqlMsg = sanitizeAuthMessage(
-      res.errors.map((item) => item?.message || "Unknown GraphQL error").filter(Boolean).join("; "),
-      spDc
-    );
-    console.warn("account GraphQL errors:", gqlMsg);
-    throw new Error(`profileAttributes GraphQL error: ${gqlMsg}`);
-  }
-  throw new Error("profileAttributes returned no data.me.profile");
+  return {
+    id: me.uri ? me.uri.replace(/^spotify:user:/, "") : me.username,
+    name: me.name || me.username,
+    imageUrl: imageOf(me.avatar),
+    page: "me",
+  };
 }
 
 // ============================================================================
@@ -2210,6 +2185,8 @@ function youtubeCookie() {
 async function throughYtdlp(id, why) {
   const ytdlp = await program("yt-dlp", "--version");
   if (!ytdlp) throw why;
+  // A user's own yt-dlp config (output templates, cookies, formats) would
+  // change what the line printed below looks like, so it's left out.
   const args = [
     "--ignore-config",
     "--config-locations",
@@ -2224,11 +2201,10 @@ async function throughYtdlp(id, why) {
     "--print",
     "%(.{url,http_headers})j",
   ];
+  // A JS runtime lets yt-dlp answer YouTube's challenges. It's optional, so a
+  // runtime the plugin may not start is skipped rather than stopping playback.
   for (const rt of ["deno", "node", "bun"]) {
-    let path = null;
-    try {
-      path = await program(rt, "--version");
-    } catch {}
+    const path = await program(rt, "--version").catch(() => null);
     if (path) {
       args.push("--js-runtimes", `${rt}:${path}`);
       break;
@@ -2254,10 +2230,12 @@ async function throughYtdlp(id, why) {
 function ytdlpFailure(output) {
   const said = output.split("\n").reverse().find((l) => l.startsWith("ERROR:")) || output.trim() || "yt-dlp stopped";
   const why = said.replace(/^ERROR:\s*(\[[^\]]*\]\s*)?(\S+:\s*)?/, "");
-  if (/not a bot|sign in to confirm|please sign in|login_required|login required|cookies are (?:no longer|not) valid|authentication required/i.test(why)) {
-    return fail("signIn", t("YouTube asks you to sign in to play this"));
+  // Signing in to Spotify can't get past YouTube's bot check, so it isn't
+  // reported as a sign-in failure.
+  if (/not a bot/i.test(why)) return new Error(t("YouTube took this for a bot: try again later"));
+  if (/unavailable|private|removed|not available|premium|confirm your age|age-restricted/i.test(why)) {
+    return fail("unavailable", why);
   }
-  if (/unavailable|private|removed|not available|premium/i.test(why)) return fail("unavailable", why);
   return new Error(why);
 }
 
@@ -2277,6 +2255,14 @@ const serving = [];
 const servingAtMost = 3;
 const servedWithin = 10 * 60 * 1000;
 const portTries = 3;
+
+// Without an I/O timeout ffmpeg waits forever on a stream that stalls mid-song.
+// Builds disagree on which option they take: some macOS builds reject
+// rw_timeout, and reports differ on timeout, while help output lists both
+// regardless. So the first that ffmpeg refuses is dropped for the next, and
+// playback carries on without one only when it refuses them all.
+const stallOptions = ["rw_timeout", "timeout"];
+let stallOption = 0;
 const listenSettle = 300;
 
 // ffmpeg prints "Output #0" once a player has connected to its listener, so the
@@ -2296,11 +2282,15 @@ async function serve(source, bitRate) {
     throw fail("setup", t("MyGotify plays audio through ffmpeg: install it with Homebrew, or so that it's on the PATH"));
   }
   const pieces = await asksInPieces(ffmpeg);
-  for (let tries = 1; ; tries++) {
+  for (let tries = 1; ; ) {
     try {
       return await serveOn(20000 + Math.floor(Math.random() * 40000), ffmpeg, pieces, source, bitRate);
     } catch (e) {
-      if (!e.portTaken || tries >= portTries) throw e;
+      if (e.refusedStallOption) {
+        stallOption++;
+        continue;
+      }
+      if (!e.portTaken || tries++ >= portTries) throw e;
     }
   }
 }
@@ -2308,6 +2298,7 @@ async function serve(source, bitRate) {
 async function serveOn(port, ffmpeg, pieces, source, bitRate) {
   stopWaiting();
   const headers = source.http_headers || {};
+  const stall = stallOptions[stallOption];
   const proc = host.spawn(ffmpeg, [
     "-nostdin",
     "-hide_banner",
@@ -2318,8 +2309,7 @@ async function serveOn(port, ffmpeg, pieces, source, bitRate) {
     "1",
     "-reconnect_delay_max",
     "5",
-    "-rw_timeout",
-    "15000000",
+    ...(stall ? [`-${stall}`, "15000000"] : []),
     ...(pieces ? ["-request_size", String(10 << 20)] : []),
     ...(headers["User-Agent"] ? ["-user_agent", headers["User-Agent"]] : []),
     "-i",
@@ -2353,6 +2343,8 @@ async function serveOn(port, ffmpeg, pieces, source, bitRate) {
     const said = proc.errorOutput();
     const e = new Error(`ffmpeg stopped: ${said.trim().split("\n").pop()}`);
     e.portTaken = /address already in use/i.test(said);
+    e.refusedStallOption =
+      Boolean(stall) && (said.includes(`Option ${stall} not found`) || said.includes(`Unrecognized option '${stall}'`));
     return e;
   };
 
